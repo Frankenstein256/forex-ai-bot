@@ -2,7 +2,6 @@ import os
 import requests
 import yfinance as yf
 import pandas as pd
-import pandas_ta as ta
 
 # --- CONFIGURATION ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -35,10 +34,14 @@ def analyze_symbol(symbol):
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
-    # 1. Volatility Filter: Calculate 14-period ATR
-    df['ATR'] = ta.atr(df['High'], df['Low'], df['Close'], length=14)
+    # 1. Native Volatility Filter: Calculate 14-period ATR using pure pandas
+    high_low = df['High'] - df['Low']
+    high_close = abs(df['High'] - df['Close'].shift())
+    low_close = abs(df['Low'] - df['Close'].shift())
+    true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    df['ATR'] = true_range.rolling(window=14).mean()
     
-    # Grab last completed candles (c0: current forming, c1: last closed, c2: middle, c3: left)
+    # Grab last completed candles (c1: last closed, c2: middle, c3: left)
     c1 = df.iloc[-2]
     c2 = df.iloc[-3]
     c3 = df.iloc[-4]
@@ -129,4 +132,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-        
+    
