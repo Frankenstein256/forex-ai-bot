@@ -1,4 +1,4 @@
-requests
+yfinance
 pandas
-yfinance>=0.2.54
-numpy
+pandas-ta
+requests
