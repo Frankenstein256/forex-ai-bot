@@ -1,168 +1,132 @@
 import os
-import time
 import requests
-import pandas as pd
 import yfinance as yf
+import pandas as pd
+import pandas_ta as ta
 
-# ==========================================
-# SECRETS & CONFIGURATION
-# ==========================================
+# --- CONFIGURATION ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# Pair mappings for market data
-SYMBOLS = {
-    "XAU/USD": "GC=F",
-    "EUR/USD": "EURUSD=X",
-    "USD/JPY": "JPY=X"
-}
+SYMBOLS = ["EURUSD=X", "GC=F", "USDJPY=X"]  # EURUSD, Gold (XAUUSD), USDJPY
+TIMEFRAME = "15m"
+PERIOD = "5d"
+MIN_CONFLUENCE_SCORE = 75  # Only alert setups scoring 75% or higher
 
-# Custom headers to bypass Yahoo Finance scraping blocks
-CUSTOM_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-}
-
-# ==========================================
-# TELEGRAM ALERT ENGINE
-# ==========================================
-def send_telegram_alert(asset, action, confidence, entry, stop_loss, tp1, tp2, strategy, timeframe):
-    """
-    Formats and posts the signal alert matching the PHASE ENGINE AI template.
-    """
-    is_gold = "XAU" in asset
-    multiplier = 10 if is_gold else 10000
-
-    sl_pips = abs(round((entry - stop_loss) * multiplier, 1))
-    tp1_pips = abs(round((tp1 - entry) * multiplier, 1))
-    tp2_pips = abs(round((tp2 - entry) * multiplier, 1))
-
-    decimals = 2 if is_gold else 5
-
-    message = f"""🤖 *PHASE ENGINE AI – SIGNAL ALERT*
-
-*Asset:* `{asset}`
-*Action:* `{action}`
-*AI Confidence:* `{confidence:.1f}%` 🔥
-
-📍 *Entry:* `{entry:.{decimals}f}`
-⛔ *Stop Loss:* `{stop_loss:.{decimals}f}` ({sl_pips} Pips)
-🎯 *Take Profit 1:* `{tp1:.{decimals}f}` (1:2 R:R | +{tp1_pips} Pips)
-🎯 *Take Profit 2:* `{tp2:.{decimals}f}` (1:3 R:R | +{tp2_pips} Pips)
-
-📊 *Setup Analysis:*
-• Strategy: {strategy}
-• Timeframe: {timeframe}
-
-⚡ *Manage risk responsibly according to your account size.*"""
-
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "Markdown"
-    }
-
-    try:
-        res = requests.post(url, json=payload, timeout=10)
-        print(f"[{asset}] Telegram Alert Status: {res.status_code}")
-    except Exception as e:
-        print(f"Error sending Telegram alert for {asset}: {e}")
-
-# ==========================================
-# STRATEGY SCANNER (Liquidity Sweeps + FVG)
-# ==========================================
-def analyze_market(symbol_label, ticker_symbol):
-    """
-    Downloads M15 data and checks for Liquidity Sweeps + Fair Value Gap alignments.
-    """
-    print(f"Scanning {symbol_label}...")
-
-    try:
-        ticker = yf.Ticker(ticker_symbol)
-        df = ticker.history(period="5d", interval="15m")
-    except Exception as e:
-        print(f"Failed to download data for {symbol_label}: {e}")
-        return
-
-    if df.empty or len(df) < 15:
-        print(f"Insufficient data returned for {symbol_label}")
-        return
-
-    # Standardize column naming
-    df.columns = [col.lower() for col in df.columns]
-
-    latest = df.iloc[-1]
-    prev_1 = df.iloc[-2]
-    prev_3 = df.iloc[-4]
-
-    # 1. Bullish Setup (Liquidity Sweep + FVG)
-    recent_low = df['low'].iloc[-12:-2].min()
-    liquidity_sweep_buy = (prev_1['low'] < recent_low) and (prev_1['close'] > recent_low)
-    fvg_buy = prev_1['low'] > prev_3['high']
-
-    if liquidity_sweep_buy or fvg_buy:
-        entry = float(latest['close'])
-        buffer = 1.5 if "XAU" in symbol_label else 0.0008
-        stop_loss = float(df['low'].iloc[-5:].min()) - buffer
-        risk = entry - stop_loss
-
-        if risk > 0:
-            tp1 = entry + (risk * 2)
-            tp2 = entry + (risk * 3)
-            confidence = 75.0 if (liquidity_sweep_buy and fvg_buy) else 68.5
-
-            send_telegram_alert(
-                asset=symbol_label,
-                action="BUY",
-                confidence=confidence,
-                entry=entry,
-                stop_loss=stop_loss,
-                tp1=tp1,
-                tp2=tp2,
-                strategy="Liquidity Sweep + Fair Value Gap",
-                timeframe="M15 Structural Alignment"
-            )
-            return
-
-    # 2. Bearish Setup (Liquidity Sweep + FVG)
-    recent_high = df['high'].iloc[-12:-2].max()
-    liquidity_sweep_sell = (prev_1['high'] > recent_high) and (prev_1['close'] < recent_high)
-    fvg_sell = prev_1['high'] < prev_3['low']
-
-    if liquidity_sweep_sell or fvg_sell:
-        entry = float(latest['close'])
-        buffer = 1.5 if "XAU" in symbol_label else 0.0008
-        stop_loss = float(df['high'].iloc[-5:].max()) + buffer
-        risk = stop_loss - entry
-
-        if risk > 0:
-            tp1 = entry - (risk * 2)
-            tp2 = entry - (risk * 3)
-            confidence = 75.0 if (liquidity_sweep_sell and fvg_sell) else 68.5
-
-            send_telegram_alert(
-                asset=symbol_label,
-                action="SELL",
-                confidence=confidence,
-                entry=entry,
-                stop_loss=stop_loss,
-                tp1=tp1,
-                tp2=tp2,
-                strategy="Liquidity Sweep + Fair Value Gap",
-                timeframe="M15 Structural Alignment"
-            )
-            return
-
-    print(f"No active setup found for {symbol_label}.")
-
-# ==========================================
-# SCRIPT EXECUTION
-# ==========================================
-if __name__ == "__main__":
+def send_telegram_alert(message):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        raise ValueError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID secrets in GitHub Settings!")
+        print("Telegram credentials missing!")
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
+    try:
+        requests.post(url, json=payload)
+    except Exception as e:
+        print(f"Failed to send Telegram message: {e}")
 
-    for label, ticker in SYMBOLS.items():
-        analyze_market(label, ticker)
-        time.sleep(1)  # Brief pause between symbol requests
+def analyze_symbol(symbol):
+    print(f"Scanning {symbol}...")
+    df = yf.download(tickers=symbol, period=PERIOD, interval=TIMEFRAME, progress=False)
     
+    if df.empty or len(df) < 20:
+        return None
+
+    # Handle MultiIndex columns if returned by yfinance
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    # 1. Volatility Filter: Calculate 14-period ATR
+    df['ATR'] = ta.atr(df['High'], df['Low'], df['Close'], length=14)
+    
+    # Grab last completed candles (c0: current forming, c1: last closed, c2: middle, c3: left)
+    c1 = df.iloc[-2]
+    c2 = df.iloc[-3]
+    c3 = df.iloc[-4]
+    
+    atr = c1['ATR']
+    if pd.isna(atr) or atr == 0:
+        return None
+
+    setup_type = None
+    fvg_size = 0.0
+    fvg_top = 0.0
+    fvg_bottom = 0.0
+    
+    # 2. Bullish FVG Detection: Low of c1 > High of c3
+    if c1['Low'] > c3['High']:
+        fvg_size = c1['Low'] - c3['High']
+        if fvg_size >= (1.0 * atr):  # ATR Volatility Filter
+            setup_type = "BULLISH FVG"
+            fvg_top = c1['Low']
+            fvg_bottom = c3['High']
+
+    # 3. Bearish FVG Detection: High of c1 < Low of c3
+    elif c1['High'] < c3['Low']:
+        fvg_size = c3['Low'] - c1['High']
+        if fvg_size >= (1.0 * atr):  # ATR Volatility Filter
+            setup_type = "BEARISH FVG"
+            fvg_top = c3['Low']
+            fvg_bottom = c1['High']
+
+    if not setup_type:
+        return None  # No high-volatility FVG found
+
+    # 4. Institutional Confluence Scoring System (0 - 100%)
+    score = 50  # Base score for passing ATR threshold
+    
+    # Displacement Factor: Large displacement candle (c2) adds confidence
+    c2_body = abs(c2['Close'] - c2['Open'])
+    if c2_body > (1.2 * atr):
+        score += 25
+        
+    # Liquidity Sweep Factor: Check if c3 swept the prior 5-candle extreme
+    prior_high = df['High'].iloc[-9:-4].max()
+    prior_low = df['Low'].iloc[-9:-4].min()
+    
+    if setup_type == "BULLISH FVG" and c3['Low'] < prior_low:
+        score += 25  # Swept sell-side liquidity before displacement
+    elif setup_type == "BEARISH FVG" and c3['High'] > prior_high:
+        score += 25  # Swept buy-side liquidity before displacement
+
+    # Filter out low-probability trades
+    if score < MIN_CONFLUENCE_SCORE:
+        print(f"Setup found for {symbol} but score ({score}%) was below threshold.")
+        return None
+
+    # Calculate Institutional Risk Parameters
+    close_price = c1['Close']
+    if setup_type == "BULLISH FVG":
+        sl = fvg_bottom - (0.5 * atr)
+        tp = close_price + (2.0 * abs(close_price - sl))
+    else:
+        sl = fvg_top + (0.5 * atr)
+        tp = close_price - (2.0 * abs(close_price - sl))
+
+    alert_msg = (
+        f"⚡ *PHASE ENGINE AI: HIGH-PROBABILITY SIGNAL* ⚡\n\n"
+        f"📌 *Asset:* `{symbol}`\n"
+        f"🎯 *Setup:* `{setup_type}`\n"
+        f"📊 *Confluence Score:* `{score}%`\n"
+        f"⏱ *Timeframe:* `M15`\n\n"
+        f"💵 *Current Price:* `{close_price:.5f}`\n"
+        f"🛡 *Stop Loss (SL):* `{sl:.5f}`\n"
+        f"📈 *Take Profit (TP):* `{tp:.5f}`\n"
+        f"📏 *FVG Zone:* `{fvg_bottom:.5f} - {fvg_top:.5f}`\n\n"
+        f"🔥 _Setup verified with ATR Volatility & Liquidity Sweep filters._"
+    )
+    return alert_msg
+
+def main():
+    print("Starting Phase Engine Scanner...")
+    for symbol in SYMBOLS:
+        try:
+            alert = analyze_symbol(symbol)
+            if alert:
+                send_telegram_alert(alert)
+                print(f"Alert sent for {symbol}!")
+        except Exception as e:
+            print(f"Error scanning {symbol}: {e}")
+
+if __name__ == "__main__":
+    main()
+        
