@@ -2,6 +2,7 @@ import os
 import requests
 import yfinance as yf
 import pandas as pd
+from datetime import datetime, timezone
 
 # --- CONFIGURATION ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -11,6 +12,24 @@ SYMBOLS = ["EURUSD=X", "GC=F", "USDJPY=X"]  # EURUSD, Gold (XAUUSD), USDJPY
 TIMEFRAME = "15m"
 PERIOD = "5d"
 MIN_CONFLUENCE_SCORE = 75  # Only alert setups scoring 75% or higher
+
+def is_market_open():
+    """Checks if global forex/commodity markets are currently open (UTC)."""
+    now = datetime.now(timezone.utc)
+    weekday = now.weekday()  # 0 = Mon, 4 = Fri, 5 = Sat, 6 = Sun
+    hour = now.hour
+
+    # Saturday is fully closed
+    if weekday == 5:
+        return False
+    # Friday after 21:00 UTC is closed
+    if weekday == 4 and hour >= 21:
+        return False
+    # Sunday before 21:00 UTC is closed
+    if weekday == 6 and hour < 21:
+        return False
+    
+    return True
 
 def send_telegram_alert(message):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -120,6 +139,10 @@ def analyze_symbol(symbol):
     return alert_msg
 
 def main():
+    if not is_market_open():
+        print("Markets are closed for the weekend. Scanner in standby mode.")
+        return
+
     print("Starting Phase Engine Scanner...")
     for symbol in SYMBOLS:
         try:
@@ -132,4 +155,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
+        
