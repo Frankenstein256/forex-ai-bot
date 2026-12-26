@@ -5,46 +5,41 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-# --- CONFIGURATION ---
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 SYMBOLS = ["EURUSD=X", "GC=F", "USDJPY=X"]
 TIMEFRAME = "15m"
 PERIOD = "5d"
-MIN_CONFLUENCE_SCORE = 75
-COOLDOWN_MINUTES = 60
+
+# Set True for 24/5 scanning (still tagged by session); False for London+NY only
+USE_24H_SCAN = True
+MIN_CONFLUENCE_SCORE = 60
+FVG_ATR_MIN = 0.75
+COOLDOWN_MINUTES = 45
+FLIP_FLOP_MINUTES = 120
 STATE_FILE = "alert_state.json"
 
-# GMT / UTC session windows (toggleable)
-USE_SESSION_FILTER = True
-SESSIONS_UTC = [
-    (7, 0, 10, 0),     # London open
-    (12, 30, 16, 0),   # NY open / overlap
-]
 
-
-def is_market_open(now: datetime | None = None) -> tuple[bool, str]:
+def session_info(now: datetime | None = None) -> tuple[bool, str]:
     dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    weekday = dt.weekday()
-    hour = dt.hour
-    minutes = hour * 60 + dt.minute
+    wd, hr, mins = dt.weekday(), dt.hour, dt.hour * 60 + dt.minute
 
-    if weekday == 5:
-        return False, "WEEKEND_SAT"
-    if weekday == 4 and hour >= 21:
-        return False, "WEEKEND_FRI_CLOSE"
-    if weekday == 6 and hour < 21:
-        return False, "WEEKEND_SUN_PREOPEN"
+    if wd == 5 or (wd == 4 and hr >= 21) or (wd == 6 and hr < 21):
+        return False, "MARKET_CLOSED"
 
-    if not USE_SESSION_FILTER:
-        return True, "ALL_HOURS"
+    if 7 * 60 <= mins <= 10 * 60:
+        tag = "LONDON"
+    elif 12 * 60 + 30 <= mins <= 16 * 60:
+        tag = "NY_OVERLAP"
+    elif 16 * 60 < mins <= 21 * 60:
+        tag = "NY_LATE"
+    else:
+        tag = "ASIA_THIN"
 
-    for sh, sm, eh, em in SESSIONS_UTC:
-        if (sh * 60 + sm) <= minutes <= (eh * 60 + em):
-            return True, f"SESSION_{sh:02d}{sm:02d}_{eh:02d}{em:02d}_UTC"
-
-    return False, "OFF_SESSION"
+    if not USE_24H_SCAN and tag == "ASIA_THIN":
+        return False, "SKIP_ASIA_THIN"
+    return True, tag
 
 
 def load_state() -> dict:
@@ -58,24 +53,20 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
-    except Exception as e:
-        print(f"Failed to save state: {e}")
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
 
 
-def send_telegram_alert(message: str) -> None:
+def send_telegram(text: str) -> None:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram credentials missing!")
+        print("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
-    try:
-        resp = requests.post(url, json=payload, timeout=15)
-        resp.raise_for_status()
-    except Exception as e:
-        print(f"Failed to send Telegram message: {e}")
+    r = requests.post(
+        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+        json={"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "Markdown"},
+        timeout=15,
+    )
+    r.raise_for_status()
 
 
 def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -85,36 +76,32 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def get_htf_bias(symbol: str) -> str:
-    """H1 EMA(50) vs EMA(200) bias to reduce counter-trend flip-flops."""
-    df_h1 = yf.download(tickers=symbol, period="1mo", interval="1h", progress=False)
-    if df_h1.empty or len(df_h1) < 205:
+    df = yf.download(tickers=symbol, period="1mo", interval="1h", progress=False)
+    if df.empty or len(df) < 60:
         return "NEUTRAL"
-    df_h1 = normalize_df(df_h1)
-    ema50 = df_h1["Close"].ewm(span=50, adjust=False).mean().iloc[-1]
-    ema200 = df_h1["Close"].ewm(span=200, adjust=False).mean().iloc[-1]
-    close_h1 = df_h1["Close"].iloc[-1]
-    if ema50 > ema200 and close_h1 > ema200:
+    df = normalize_df(df)
+    ema_fast = float(df["Close"].ewm(span=21, adjust=False).mean().iloc[-1])
+    ema_slow = float(df["Close"].ewm(span=55, adjust=False).mean().iloc[-1])
+    close = float(df["Close"].iloc[-1])
+    if ema_fast > ema_slow and close >= ema_slow:
         return "BULLISH"
-    if ema50 < ema200 and close_h1 < ema200:
+    if ema_fast < ema_slow and close <= ema_slow:
         return "BEARISH"
     return "NEUTRAL"
 
 
-def price_decimals(symbol: str) -> int:
+def decimals_for(symbol: str) -> int:
     if "GC=F" in symbol or "XAU" in symbol:
         return 2
-    if "JPY" in symbol:
-        return 3
-    return 5
+    return 3 if "JPY" in symbol else 5
 
 
-def analyze_symbol(symbol: str, session_tag: str, state: dict) -> str | None:
-    print(f"Scanning {symbol}...")
+def scan_symbol(symbol: str, session_tag: str, state: dict) -> str | None:
     raw = yf.download(tickers=symbol, period=PERIOD, interval=TIMEFRAME, progress=False)
     if raw.empty or len(raw) < 25:
         return None
-
     df = normalize_df(raw)
+
     tr = pd.concat(
         [
             df["High"] - df["Low"],
@@ -123,135 +110,95 @@ def analyze_symbol(symbol: str, session_tag: str, state: dict) -> str | None:
         ],
         axis=1,
     ).max(axis=1)
-    df["ATR"] = tr.rolling(window=14).mean()
+    df["ATR"] = tr.rolling(14).mean()
 
-    c1 = df.iloc[-2]  # last completed candle
-    c2 = df.iloc[-3]
-    c3 = df.iloc[-4]
-    candle_ts = str(df.index[-2])
-
+    c1, c2, c3 = df.iloc[-2], df.iloc[-3], df.iloc[-4]
+    bar_id = str(df.index[-2])
     atr = float(c1["ATR"])
     if pd.isna(atr) or atr <= 0:
         return None
 
-    # Deduplicate same bar & enforce cooldown
-    sym_state = state.get(symbol, {})
-    if sym_state.get("last_bar") == candle_ts:
-        return None
-
+    sym = state.get(symbol, {})
     now_ts = datetime.now(timezone.utc).timestamp()
-    last_alert_ts = sym_state.get("last_alert_ts", 0)
-    if (now_ts - last_alert_ts) < COOLDOWN_MINUTES * 60:
+    if sym.get("last_bar") == bar_id:
+        return None
+    if (now_ts - sym.get("last_alert_ts", 0)) < COOLDOWN_MINUTES * 60:
         return None
 
-    setup_type = None
-    fvg_top = fvg_bottom = 0.0
-
-    # Bullish FVG + reclaim check
-    if c1["Low"] > c3["High"] and (c1["Low"] - c3["High"]) >= (1.0 * atr):
-        setup_type = "BULLISH FVG"
-        fvg_bottom, fvg_top = float(c3["High"]), float(c1["Low"])
-    # Bearish FVG + reclaim check
-    elif c1["High"] < c3["Low"] and (c3["Low"] - c1["High"]) >= (1.0 * atr):
-        setup_type = "BEARISH FVG"
-        fvg_bottom, fvg_top = float(c1["High"]), float(c3["Low"])
-
-    if not setup_type:
+    setup = None
+    low_z = high_z = 0.0
+    if c1["Low"] > c3["High"] and (c1["Low"] - c3["High"]) >= FVG_ATR_MIN * atr:
+        setup, low_z, high_z = "LONG_FVG", float(c3["High"]), float(c1["Low"])
+    elif c1["High"] < c3["Low"] and (c3["Low"] - c1["High"]) >= FVG_ATR_MIN * atr:
+        setup, low_z, high_z = "SHORT_FVG", float(c1["High"]), float(c3["Low"])
+    if not setup:
         return None
 
-    htf_bias = get_htf_bias(symbol)
-    close_price = float(c1["Close"])
-
-    # Anti-chase guard: reject if price already stretched outside the FVG by > 1 ATR
-    if setup_type == "BULLISH FVG" and (close_price - fvg_top) > atr:
-        return None
-    if setup_type == "BEARISH FVG" and (fvg_bottom - close_price) > atr:
+    bias = get_htf_bias(symbol)
+    if (setup == "LONG_FVG" and bias == "BEARISH") or (setup == "SHORT_FVG" and bias == "BULLISH"):
         return None
 
-    # Weighted confluence breakdown (no hardcoded 75% lock)
-    prior_high = float(df["High"].iloc[-9:-4].max())
-    prior_low = float(df["Low"].iloc[-9:-4].min())
+    if sym.get("last_side") and sym["last_side"] != setup:
+        if (now_ts - sym.get("last_alert_ts", 0)) < FLIP_FLOP_MINUTES * 60:
+            return None
+
+    close_px = float(c1["Close"])
+    prior_hi = float(df["High"].iloc[-9:-4].max())
+    prior_lo = float(df["Low"].iloc[-9:-4].min())
     c2_body = abs(float(c2["Close"]) - float(c2["Open"]))
 
     checks = {
-        "htf_trend": (setup_type == "BULLISH FVG" and htf_bias == "BULLISH")
-        or (setup_type == "BEARISH FVG" and htf_bias == "BEARISH"),
-        "displacement": c2_body >= (1.2 * atr),
-        "liquidity_sweep": (setup_type == "BULLISH FVG" and float(c3["Low"]) < prior_low)
-        or (setup_type == "BEARISH FVG" and float(c3["High"]) > prior_high),
-        "in_zone_or_retest": (fvg_bottom <= close_price <= fvg_top)
-        or abs(close_price - (fvg_top if setup_type == "BULLISH FVG" else fvg_bottom)) <= 0.5 * atr,
+        "session_prime": session_tag in ("LONDON", "NY_OVERLAP", "NY_LATE"),
+        "htf_aligned": (setup == "LONG_FVG" and bias == "BULLISH")
+        or (setup == "SHORT_FVG" and bias == "BEARISH"),
+        "displacement": c2_body >= 1.0 * atr,
+        "sweep": (setup == "LONG_FVG" and float(c3["Low"]) < prior_lo)
+        or (setup == "SHORT_FVG" and float(c3["High"]) > prior_hi),
     }
-    weights = {
-        "htf_trend": 35,
-        "displacement": 25,
-        "liquidity_sweep": 25,
-        "in_zone_or_retest": 15,
-    }
+    weights = {"session_prime": 25, "htf_aligned": 30, "displacement": 25, "sweep": 20}
     score = sum(w for k, w in weights.items() if checks[k])
-
-    if not checks["htf_trend"] or score < MIN_CONFLUENCE_SCORE:
-        print(f"Skipped {symbol}: score={score}%, checks={checks}")
+    if score < MIN_CONFLUENCE_SCORE:
         return None
 
-    if setup_type == "BULLISH FVG":
-        sl = fvg_bottom - (0.5 * atr)
-        tp = close_price + (2.0 * abs(close_price - sl))
+    if setup == "LONG_FVG":
+        sl = low_z - 0.5 * atr
+        tp = close_px + 2.0 * abs(close_px - sl)
     else:
-        sl = fvg_top + (0.5 * atr)
-        tp = close_price - (2.0 * abs(close_price - sl))
+        sl = high_z + 0.5 * atr
+        tp = close_px - 2.0 * abs(close_px - sl)
 
-    # Avoid flip-flopping directly against a very recent opposite alert
-    if sym_state.get("last_side") and sym_state["last_side"] != setup_type:
-        if (now_ts - last_alert_ts) < (COOLDOWN_MINUTES * 2) * 60:
-            print(f"Skipped {symbol}: flip-flop guard active.")
-            return None
+    state[symbol] = {"last_bar": bar_id, "last_alert_ts": now_ts, "last_side": setup}
 
-    state[symbol] = {
-        "last_bar": candle_ts,
-        "last_alert_ts": now_ts,
-        "last_side": setup_type,
-    }
-
-    dec = price_decimals(symbol)
-    fmt = f"{{:.{dec}f}}"
-    passed = [k for k, ok in checks.items() if ok]
-
+    d = decimals_for(symbol)
+    f = f"{{:.{d}f}}"
+    tags = ", ".join(k for k, v in checks.items() if v)
     return (
-        f"⚡ *PHASE ENGINE AI: SIGNAL* ⚡\n\n"
-        f"📌 *Asset:* `{symbol}` ({session_tag})\n"
-        f"🧭 *H1 Bias:* `{htf_bias}`\n"
-        f"🎯 *Setup:* `{setup_type}`\n"
-        f"📊 *Score:* `{score}%` ({', '.join(passed)})\n"
-        f"⏱ *Timeframe:* `M15`\n\n"
-        f"💵 *Entry:* `{fmt.format(close_price)}`\n"
-        f"🛡 *SL:* `{fmt.format(sl)}`\n"
-        f"📈 *TP:* `{fmt.format(tp)}`\n"
-        f"📏 *FVG Zone:* `{fmt.format(fvg_bottom)} - {fmt.format(fvg_top)}`"
+        f"⚡ *PHASE ENGINE AI* | `{setup}`\n"
+        f"📌 `{symbol}` | Session: `{session_tag}` | H1: `{bias}`\n"
+        f"📊 Score: `{score}%` ({tags})\n"
+        f"💵 Entry `{f.format(close_px)}` | SL `{f.format(sl)}` | TP `{f.format(tp)}`\n"
+        f"📏 Zone `{f.format(low_z)} - {f.format(high_z)}`"
     )
 
 
 def main() -> None:
-    open_ok, reason = is_market_open()
-    if not open_ok:
-        print(f"Scanner standby ({reason}).")
+    ok, tag = session_info()
+    if not ok:
+        print(f"Standby: {tag}")
         return
 
     state = load_state()
     changed = False
-
-    print(f"Starting Phase Engine Scanner ({reason})...")
     for symbol in SYMBOLS:
         try:
-            alert = analyze_symbol(symbol, reason, state)
-            if alert:
-                send_telegram_alert(alert)
+            msg = scan_symbol(symbol, tag, state)
+            if msg:
+                send_telegram(msg)
                 changed = True
-                print(f"Alert sent for {symbol}!")
         except Exception as e:
-            print(f"Error scanning {symbol}: {e}")
+            print(f"{symbol} error: {e}")
 
-    if changed:
+    if changed or not os.path.exists(STATE_FILE):
         save_state(state)
 
 
